@@ -35,31 +35,36 @@ Submissions are evaluated on the [Codabench](https://www.codabench.org/) platfor
 
 ### Directory Structure
 
-All data lives under `data/` in a unified layout. The 2026 challenge data and the 2025 training data (with GT annotations) coexist in the same directories.
+All data lives under `data/` in a unified layout, split into `train/`, `val/`, and `test/` subdirectories within each data type. Training data (89 sequences with GT annotations) comes from the 2025 edition; val and test data (20 sequences) are the 2026 challenge.
 
 ```
 data/
 ├── videos/
-│   ├── {sequence}.mp4          # 20 challenge sequences (2026, flat)
-│   └── train/
-│       └── {sequence}.mp4      # 89 training sequences (from 2025)
+│   ├── train/                  # 89 training videos (from 2025)
+│   ├── val/                    # 6 validation videos (2026)
+│   └── test/                   # 14 test videos (2026)
 ├── cameras/
-│   └── {sequence}.npz          # 109 camera files (20 challenge + 89 train)
+│   ├── train/                  # 89 camera files
+│   ├── val/                    # 6 camera files
+│   └── test/                   # 14 camera files
 ├── boxes/
-│   └── {sequence}.npy          # 20 bounding box files (challenge only)
+│   ├── val/                    # 6 bounding box files
+│   └── test/                   # 14 bounding box files
 ├── skel_2d/
-│   └── {sequence}.npy          # 20 skeleton files (challenge only)
+│   ├── val/                    # 6 skeleton 2D files
+│   └── test/                   # 14 skeleton 2D files
 ├── skel_3d/
-│   └── {sequence}.npy          # 20 skeleton files (challenge only)
+│   ├── val/                    # 6 skeleton 3D files
+│   └── test/                   # 14 skeleton 3D files
 ├── poses/
-│   └── {sequence}.npz          # 89 SMPL GT pose files (train only)
+│   └── train/                  # 89 SMPL GT pose files (train only)
 ├── tracking/
-│   └── {sequence}.parquet      # 89 tracking GT files (train only)
+│   └── train/                  # 89 tracking GT files (train only)
 ├── images/                     # Extracted frames (generate via video2image.py)
-│   └── {sequence}/
+│   └── {split}/{sequence}/
 │       ├── 00000.jpg
 │       └── ...
-├── sequences_full.txt          # 20 challenge sequence names
+├── sequences_full.txt          # 20 challenge sequence names (val + test)
 ├── sequences_val.txt           # 6 validation sequence names
 ├── sequences_test.txt          # 14 test sequence names
 ├── sequences_train_2025.txt    # 89 training sequence names (from 2025)
@@ -68,12 +73,13 @@ data/
 
 ### Sequences
 
-**20 total sequences** from 8 FIFA World Cup 2022 matches, split into:
+**109 total sequences** from 8 FIFA World Cup 2022 matches, organized in three splits:
 
-| Split | Count | Sequences |
-|-------|-------|-----------|
-| **Validation** | 6 | `ARG_CRO_225412`, `MOR_POR_193202`, `NET_ARG_004041`, `ENG_FRA_231427`, `MOR_POR_184642`, `ARG_FRA_184210` |
-| **Test** | 14 | `ARG_CRO_000737`, `ARG_FRA_183303`, `BRA_KOR_230503`, `CRO_MOR_190500`, `ENG_FRA_223104`, `FRA_MOR_220726`, `MOR_POR_180940`, `CRO_MOR_182145`, `NET_ARG_003203`, `ENG_FRA_224512`, `CRO_MOR_193052`, `FRA_MOR_221546`, `ENG_FRA_220243`, `BRA_KOR_234113` |
+| Split | Count | Description | Sequence list |
+|-------|-------|-------------|---------------|
+| **Train** | 89 | From 2025 edition, with GT poses and tracking | `sequences_train_2025.txt` |
+| **Validation** | 6 | 2026 challenge, public leaderboard | `sequences_val.txt` |
+| **Test** | 14 | 2026 challenge, hidden leaderboard | `sequences_test.txt` |
 
 Naming convention: `{TEAM1}_{TEAM2}_{HHMMSS}` where `HHMMSS` is a timestamp identifier.
 
@@ -90,21 +96,19 @@ Naming convention: `{TEAM1}_{TEAM2}_{HHMMSS}` where `HHMMSS` is a timestamp iden
 
 ### Local Data Inventory
 
-| Directory | Files | Size | Source | Notes |
-|-----------|-------|------|--------|-------|
-| `videos/` (flat) | 20 | 776 MB | FIFA OneDrive | 2026 challenge sequences |
-| `videos/train/` | 89 | 4.0 GB | S3 (`fifa-skeletal-tracking-light-2025`) | 2025 training sequences |
-| `cameras/` | 109 | ~49 MB | HuggingFace + S3 | All sequences (20 challenge + 89 train) |
-| `boxes/` | 20 | 21 MB | HuggingFace | 2026 challenge only (per-sequence `.npy`) |
-| `skel_2d/` | 20 | 266 MB | HuggingFace | 2026 challenge only |
-| `skel_3d/` | 20 | 399 MB | HuggingFace | 2026 challenge only |
-| `poses/` | 89 | 984 MB | S3 | SMPL GT annotations (train only) |
-| `tracking/` | 89 | 38 MB | S3 | Tracking GT (train only, `.parquet`) |
-| **Total** | | **~6.5 GB** | | |
+| Directory | train | val | test | Source |
+|-----------|-------|-----|------|--------|
+| `videos/` | 89 (4.0 GB) | 6 (215 MB) | 14 (561 MB) | OneDrive + S3 |
+| `cameras/` | 89 | 6 | 14 | HuggingFace + S3 |
+| `boxes/` | — | 6 | 14 | HuggingFace |
+| `skel_2d/` | — | 6 | 14 | HuggingFace |
+| `skel_3d/` | — | 6 | 14 | HuggingFace |
+| `poses/` | 89 (984 MB) | — | — | S3 |
+| `tracking/` | 89 (38 MB) | — | — | S3 |
 
 **Not yet generated locally:**
 - `images/` — frame extraction from videos (run `video2image.py`; only needed for `preprocess.py`)
-- Per-sequence `skel_2d`/`skel_3d` for training sequences (generate via `preprocess.py` or derive from the `visio-scanning` repo)
+- `boxes/train/`, `skel_2d/train/`, `skel_3d/train/` — not available for training sequences (generate via `preprocess.py` or derive from the `visio-scanning` repo)
 
 ---
 
