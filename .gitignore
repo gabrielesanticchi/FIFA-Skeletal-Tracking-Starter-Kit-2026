@@ -1,1 +1,22 @@
 .DS_Store
+__pycache__/
+*.pyc
+.venv/
+
+# Data files (large binary assets — not tracked in git)
+data/videos/
+data/images/
+data/cameras/
+data/boxes/
+data/skel_2d/
+data/skel_3d/
+data/poses/
+data/tracking/
+
+# Keep sequence lists and pitch points tracked
+!data/sequences_*.txt
+!data/pitch_points.txt
+
+# Output artifacts
+output/
+outputs/
