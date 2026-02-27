@@ -1,0 +1,634 @@
+"""OpenCV GUI to compare GT vs VISIO bounding boxes and skeletons.
+
+GT shown in BLUE, VISIO inference shown in RED.
+
+Usage:
+    python scripts/visualize_bbox_comparison.py --sequence ARG_CRO_220001
+    python scripts/visualize_bbox_comparison.py --sequence ARG_CRO_220001 --split train --fps 25
+
+Controls:
+    Left / Right arrows  : previous / next frame
+    Space                : play / pause
+    G                    : toggle GT boxes + skeleton
+    V                    : toggle VISIO boxes + skeleton
+    B                    : toggle bounding boxes on/off
+    S                    : toggle skeletons on/off
+    Q / Esc              : quit
+    Trackbar             : scrub to any frame
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+DISPLAY_W = 1280
+DISPLAY_H = 720
+
+GT_COLOR_BGR = (255, 100, 30)       # blue in BGR
+VISIO_COLOR_BGR = (40, 40, 220)     # red in BGR
+BOX_THICKNESS = 2
+SKELETON_THICKNESS = 2
+JOINT_RADIUS = 3
+FONT = cv2.FONT_HERSHEY_SIMPLEX
+FONT_SCALE = 0.45
+FONT_THICKNESS = 1
+
+# COCO 17 keypoint names and skeleton connections
+COCO_KEYPOINT_NAMES = [
+    "nose", "left_eye", "right_eye", "left_ear", "right_ear",
+    "left_shoulder", "right_shoulder", "left_elbow", "right_elbow",
+    "left_wrist", "right_wrist", "left_hip", "right_hip",
+    "left_knee", "right_knee", "left_ankle", "right_ankle",
+]
+
+# COCO skeleton limb connections (pairs of keypoint indices)
+COCO_SKELETON = [
+    (0, 1), (0, 2), (1, 3), (2, 4),              # head
+    (5, 6),                                        # shoulders
+    (5, 7), (7, 9),                                # left arm
+    (6, 8), (8, 10),                               # right arm
+    (5, 11), (6, 12),                              # torso
+    (11, 12),                                      # hips
+    (11, 13), (13, 15),                            # left leg
+    (12, 14), (14, 16),                            # right leg
+]
+
+# SMPL 24 joint names
+SMPL_JOINT_NAMES = [
+    "pelvis", "left_hip", "right_hip", "spine1", "left_knee", "right_knee",
+    "spine2", "left_ankle", "right_ankle", "spine3", "left_foot", "right_foot",
+    "neck", "left_collar", "right_collar", "head", "left_shoulder", "right_shoulder",
+    "left_elbow", "right_elbow", "left_wrist", "right_wrist", "left_hand", "right_hand",
+]
+
+# SMPL skeleton limb connections (pairs of SMPL joint indices)
+SMPL_SKELETON = [
+    (15, 12),                                      # head → neck
+    (12, 9), (9, 6), (6, 3), (3, 0),              # spine
+    (16, 18), (18, 20),                            # left arm
+    (17, 19), (19, 21),                            # right arm
+    (13, 16), (14, 17),                            # collar → shoulder
+    (12, 13), (12, 14),                            # neck → collars
+    (0, 1), (0, 2),                                # pelvis → hips
+    (1, 4), (4, 7), (7, 10),                       # left leg
+    (2, 5), (5, 8), (8, 11),                       # right leg
+]
+
+# SMPL joint parents for FK
+SMPL_JOINT_PARENTS = [-1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 12, 13, 14, 16, 17, 18, 19, 20, 21]
+
+# SMPL base joint positions in T-pose (simplified template)
+SMPL_BASE_JOINTS = np.array([
+    [0.0, 0.0, 0.0],      # 0: pelvis
+    [-0.1, -0.05, 0.0],   # 1: left_hip
+    [0.1, -0.05, 0.0],    # 2: right_hip
+    [0.0, 0.1, 0.0],      # 3: spine1
+    [-0.1, -0.4, 0.0],    # 4: left_knee
+    [0.1, -0.4, 0.0],     # 5: right_knee
+    [0.0, 0.2, 0.0],      # 6: spine2
+    [-0.1, -0.75, 0.0],   # 7: left_ankle
+    [0.1, -0.75, 0.0],    # 8: right_ankle
+    [0.0, 0.3, 0.0],      # 9: spine3
+    [-0.1, -0.85, 0.1],   # 10: left_foot
+    [0.1, -0.85, 0.1],    # 11: right_foot
+    [0.0, 0.45, 0.0],     # 12: neck
+    [-0.15, 0.35, 0.0],   # 13: left_collar
+    [0.15, 0.35, 0.0],    # 14: right_collar
+    [0.0, 0.55, 0.0],     # 15: head
+    [-0.3, 0.3, 0.0],     # 16: left_shoulder
+    [0.3, 0.3, 0.0],      # 17: right_shoulder
+    [-0.5, 0.2, 0.0],     # 18: left_elbow
+    [0.5, 0.2, 0.0],      # 19: right_elbow
+    [-0.7, 0.15, 0.0],    # 20: left_wrist
+    [0.7, 0.15, 0.0],     # 21: right_wrist
+    [-0.8, 0.1, 0.0],     # 22: left_hand
+    [0.8, 0.1, 0.0],      # 23: right_hand
+])
+
+
+# ---------------------------------------------------------------------------
+# SMPL Forward Kinematics
+# ---------------------------------------------------------------------------
+
+def rodrigues_rotation(axis_angle: np.ndarray) -> np.ndarray:
+    """Convert axis-angle (3,) to rotation matrix (3,3) via Rodrigues' formula."""
+    if np.allclose(axis_angle, 0):
+        return np.eye(3)
+    angle = np.linalg.norm(axis_angle)
+    if angle == 0:
+        return np.eye(3)
+    axis = axis_angle / angle
+    c, s = np.cos(angle), np.sin(angle)
+    K = np.array([[0, -axis[2], axis[1]],
+                  [axis[2], 0, -axis[0]],
+                  [-axis[1], axis[0], 0]])
+    return np.eye(3) + s * K + (1 - c) * (K @ K)
+
+
+def smpl_forward_kinematics(
+    global_orient: np.ndarray,
+    body_pose: np.ndarray,
+    transl: np.ndarray,
+) -> np.ndarray:
+    """Compute SMPL 24 joint world positions from pose parameters.
+
+    Args:
+        global_orient: (3,) axis-angle global rotation.
+        body_pose: (69,) = 23 joints x 3 axis-angle.
+        transl: (3,) root translation in world coords.
+
+    Returns:
+        (24, 3) joint positions in world coordinates.
+    """
+    if np.any(np.isnan(transl)) or np.any(np.isinf(transl)):
+        transl = np.zeros(3)
+    if np.any(np.isnan(global_orient)) or np.any(np.isinf(global_orient)):
+        global_orient = np.zeros(3)
+    if np.any(np.isnan(body_pose)) or np.any(np.isinf(body_pose)):
+        body_pose = np.zeros(69)
+
+    local_rots = [np.eye(3)] * 24
+    local_rots[0] = rodrigues_rotation(global_orient)
+    for i in range(1, 24):
+        idx = (i - 1) * 3
+        if idx + 2 < len(body_pose):
+            local_rots[i] = rodrigues_rotation(body_pose[idx:idx + 3])
+
+    world_joints = np.zeros((24, 3))
+    world_rots = [np.eye(3)] * 24
+
+    for i in range(24):
+        parent = SMPL_JOINT_PARENTS[i]
+        if parent == -1:
+            world_rots[i] = local_rots[i]
+            world_joints[i] = transl + world_rots[i] @ SMPL_BASE_JOINTS[i]
+        else:
+            world_rots[i] = world_rots[parent] @ local_rots[i]
+            local_offset = SMPL_BASE_JOINTS[i] - SMPL_BASE_JOINTS[parent]
+            world_joints[i] = world_joints[parent] + world_rots[parent] @ local_offset
+
+    return world_joints
+
+
+def project_world_to_pixel(
+    point_world: np.ndarray,
+    R: np.ndarray,
+    t: np.ndarray,
+    K: np.ndarray,
+) -> Tuple[float, float]:
+    """Project a 3D world point to pixel coordinates (u, v)."""
+    p_cam = R @ point_world + t
+    if p_cam[2] <= 0:
+        return float("nan"), float("nan")
+    u = K[0, 0] * (p_cam[0] / p_cam[2]) + K[0, 2]
+    v = K[1, 1] * (p_cam[1] / p_cam[2]) + K[1, 2]
+    return float(u), float(v)
+
+
+def project_joints_to_2d(
+    joints_3d: np.ndarray,
+    R: np.ndarray,
+    t: np.ndarray,
+    K: np.ndarray,
+) -> np.ndarray:
+    """Project (N, 3) world joints to (N, 2) pixel coords. NaN if behind camera."""
+    pts_cam = (R @ joints_3d.T).T + t  # (N, 3)
+    result = np.full((len(joints_3d), 2), np.nan)
+    valid = pts_cam[:, 2] > 0
+    result[valid, 0] = K[0, 0] * (pts_cam[valid, 0] / pts_cam[valid, 2]) + K[0, 2]
+    result[valid, 1] = K[1, 1] * (pts_cam[valid, 1] / pts_cam[valid, 2]) + K[1, 2]
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Data loading helpers
+# ---------------------------------------------------------------------------
+
+def find_visio_json(sequence: str, split: str) -> Optional[Path]:
+    """Auto-discover the VISIO detections JSON for a given sequence."""
+    base = PROJECT_ROOT / "outputs" / "visio_results" / split
+    for candidate in sorted(base.rglob(f"detections/{sequence}.json")):
+        return candidate
+    return None
+
+
+def load_visio_data(
+    sequence: str, split: str
+) -> Dict[int, List[dict]]:
+    """Parse VISIO JSON into frame-indexed dict with bbox + keypoints.
+
+    Returns:
+        dict mapping frame_id -> list of dicts with keys:
+            bbox (list[4]), track_id (int), confidence (float),
+            keypoints (list of [x, y, score], 17 COCO points)
+    """
+    json_path = find_visio_json(sequence, split)
+    if json_path is None:
+        print(f"[WARN] No VISIO JSON found for sequence '{sequence}' split '{split}'")
+        return {}
+
+    print(f"[INFO] Loading VISIO detections from: {json_path}")
+    with open(json_path) as f:
+        data = json.load(f)
+
+    result: Dict[int, List[dict]] = {}
+    for frame_info in data.get("frames", []):
+        fid = int(frame_info["frame_id"])
+        entries = []
+        for det in frame_info.get("detections", []):
+            entries.append({
+                "bbox": det["bbox"],
+                "track_id": int(det.get("track_id", -1)),
+                "confidence": float(det.get("confidence", 0.0)),
+                "keypoints": det.get("keypoints", []),
+            })
+        result[fid] = entries
+    return result
+
+
+def load_gt_data(
+    sequence: str, split: str
+) -> Tuple[
+    Dict[int, List[dict]],
+    Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray],
+    Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray],
+]:
+    """Load GT bboxes and SMPL data for skeleton computation.
+
+    Returns:
+        (gt_per_frame, K_all, R_all, t_all, global_orient, body_pose, transl)
+        gt_per_frame: dict mapping frame_id -> list of dicts with bbox, person_id, joints_2d
+    """
+    cam_path = PROJECT_ROOT / "data" / "cameras" / split / f"{sequence}.npz"
+    pose_path = PROJECT_ROOT / "data" / "poses" / split / f"{sequence}.npz"
+
+    if not cam_path.exists():
+        print(f"[WARN] Camera file not found: {cam_path}")
+        return {}, None, None, None, None, None, None
+    if not pose_path.exists():
+        print(f"[WARN] Poses file not found: {pose_path}")
+        return {}, None, None, None, None, None, None
+
+    print("[INFO] Loading GT data (cameras + SMPL poses) ...")
+    cam = np.load(cam_path)
+    poses = np.load(pose_path)
+
+    K_all = cam["K"]
+    R_all = cam["R"]
+    t_all = cam["t"]
+
+    transl = poses["transl"]       # (N_persons, N_frames, 3)
+    global_orient = poses["global_orient"]  # (N_persons, N_frames, 3)
+    body_pose = poses["body_pose"]  # (N_persons, N_frames, 69)
+
+    n_persons, n_frames, _ = transl.shape
+
+    print(f"[INFO] Computing GT bboxes + skeletons for {n_persons} persons x {n_frames} frames ...")
+
+    result: Dict[int, List[dict]] = {}
+
+    for frame_id in range(n_frames):
+        K = K_all[frame_id]
+        R = R_all[frame_id]
+        t = t_all[frame_id]
+        entries = []
+
+        for person_id in range(n_persons):
+            tr = transl[person_id, frame_id]
+            if np.any(np.isnan(tr)):
+                continue
+
+            # Compute SMPL 3D joints via FK
+            joints_3d = smpl_forward_kinematics(
+                global_orient[person_id, frame_id],
+                body_pose[person_id, frame_id],
+                tr,
+            )
+
+            # Project to 2D
+            joints_2d = project_joints_to_2d(joints_3d, R, t, K)
+
+            # Approximate bbox from projected joints
+            valid_mask = ~np.isnan(joints_2d[:, 0])
+            if valid_mask.sum() < 2:
+                continue
+            valid_pts = joints_2d[valid_mask]
+            x_min, y_min = valid_pts.min(axis=0)
+            x_max, y_max = valid_pts.max(axis=0)
+            # Add padding proportional to size
+            pad_x = (x_max - x_min) * 0.1
+            pad_y = (y_max - y_min) * 0.05
+            bbox = [x_min - pad_x, y_min - pad_y, x_max + pad_x, y_max + pad_y]
+
+            entries.append({
+                "bbox": bbox,
+                "person_id": person_id,
+                "joints_2d": joints_2d,  # (24, 2) SMPL joints in pixel coords
+            })
+
+        result[frame_id] = entries
+
+    return result, K_all, R_all, t_all, global_orient, body_pose, transl
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+def draw_coco_skeleton(
+    canvas: np.ndarray,
+    keypoints: list,
+    color_bgr: Tuple[int, int, int],
+    scale: float,
+    x_off: int,
+    y_off: int,
+    conf_threshold: float = 0.3,
+) -> None:
+    """Draw COCO 17-keypoint skeleton on canvas."""
+    if not keypoints or len(keypoints) < 17:
+        return
+
+    pts = []
+    for kp in keypoints:
+        x, y, score = kp[0], kp[1], kp[2]
+        if score >= conf_threshold:
+            pts.append((int(x * scale) + x_off, int(y * scale) + y_off))
+        else:
+            pts.append(None)
+
+    # Draw limbs
+    for i, j in COCO_SKELETON:
+        if pts[i] is not None and pts[j] is not None:
+            cv2.line(canvas, pts[i], pts[j], color_bgr, SKELETON_THICKNESS, cv2.LINE_AA)
+
+    # Draw joints
+    for pt in pts:
+        if pt is not None:
+            cv2.circle(canvas, pt, JOINT_RADIUS, color_bgr, -1, cv2.LINE_AA)
+
+
+def draw_smpl_skeleton(
+    canvas: np.ndarray,
+    joints_2d: np.ndarray,
+    color_bgr: Tuple[int, int, int],
+    scale: float,
+    x_off: int,
+    y_off: int,
+) -> None:
+    """Draw SMPL 24-joint skeleton on canvas."""
+    pts = []
+    for j in range(len(joints_2d)):
+        x, y = joints_2d[j]
+        if np.isnan(x) or np.isnan(y):
+            pts.append(None)
+        else:
+            pts.append((int(x * scale) + x_off, int(y * scale) + y_off))
+
+    # Draw limbs
+    for i, j in SMPL_SKELETON:
+        if i < len(pts) and j < len(pts) and pts[i] is not None and pts[j] is not None:
+            cv2.line(canvas, pts[i], pts[j], color_bgr, SKELETON_THICKNESS, cv2.LINE_AA)
+
+    # Draw joints
+    for pt in pts:
+        if pt is not None:
+            cv2.circle(canvas, pt, JOINT_RADIUS, color_bgr, -1, cv2.LINE_AA)
+
+
+def render_frame(
+    img: np.ndarray,
+    gt_entries: List[dict],
+    visio_entries: List[dict],
+    show_gt: bool,
+    show_visio: bool,
+    show_boxes: bool,
+    show_skeletons: bool,
+) -> np.ndarray:
+    """Draw bboxes and skeletons on image and resize to display dimensions."""
+    orig_h, orig_w = img.shape[:2]
+    scale = min(DISPLAY_W / orig_w, DISPLAY_H / orig_h)
+    new_w = int(orig_w * scale)
+    new_h = int(orig_h * scale)
+
+    frame = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+
+    # Center on black canvas
+    canvas = np.zeros((DISPLAY_H, DISPLAY_W, 3), dtype=np.uint8)
+    x_off = (DISPLAY_W - new_w) // 2
+    y_off = (DISPLAY_H - new_h) // 2
+    canvas[y_off:y_off + new_h, x_off:x_off + new_w] = frame
+
+    def sc(bbox: list) -> Tuple[int, int, int, int]:
+        x1, y1, x2, y2 = bbox
+        return (
+            int(x1 * scale) + x_off,
+            int(y1 * scale) + y_off,
+            int(x2 * scale) + x_off,
+            int(y2 * scale) + y_off,
+        )
+
+    # Draw GT (blue)
+    if show_gt:
+        for entry in gt_entries:
+            if show_boxes:
+                x1, y1, x2, y2 = sc(entry["bbox"])
+                cv2.rectangle(canvas, (x1, y1), (x2, y2), GT_COLOR_BGR, BOX_THICKNESS)
+                label = f"GT {entry['person_id']}"
+                cv2.putText(canvas, label, (x1 + 2, y1 + 12), FONT, FONT_SCALE, GT_COLOR_BGR, FONT_THICKNESS)
+
+            if show_skeletons and entry.get("joints_2d") is not None:
+                draw_smpl_skeleton(canvas, entry["joints_2d"], GT_COLOR_BGR, scale, x_off, y_off)
+
+    # Draw VISIO (red)
+    if show_visio:
+        for entry in visio_entries:
+            if show_boxes:
+                x1, y1, x2, y2 = sc(entry["bbox"])
+                cv2.rectangle(canvas, (x1, y1), (x2, y2), VISIO_COLOR_BGR, BOX_THICKNESS)
+                label = f"T{entry['track_id']} {entry['confidence']:.2f}"
+                cv2.putText(canvas, label, (x1 + 2, max(10, y1 - 4)), FONT, FONT_SCALE, VISIO_COLOR_BGR, FONT_THICKNESS)
+
+            if show_skeletons and entry.get("keypoints"):
+                draw_coco_skeleton(canvas, entry["keypoints"], VISIO_COLOR_BGR, scale, x_off, y_off)
+
+    return canvas
+
+
+# ---------------------------------------------------------------------------
+# HUD overlay
+# ---------------------------------------------------------------------------
+
+def draw_hud(
+    canvas: np.ndarray,
+    frame_id: int,
+    n_frames: int,
+    show_gt: bool,
+    show_visio: bool,
+    show_boxes: bool,
+    show_skeletons: bool,
+    playing: bool,
+    n_gt: int,
+    n_visio: int,
+) -> np.ndarray:
+    """Draw status bar at top of canvas."""
+    overlay = canvas.copy()
+    cv2.rectangle(overlay, (0, 0), (DISPLAY_W, 32), (0, 0, 0), -1)
+    cv2.addWeighted(overlay, 0.6, canvas, 0.4, 0, canvas)
+
+    status = "PLAY" if playing else "PAUSE"
+    gt_str = f"GT:ON({n_gt})" if show_gt else "GT:OFF"
+    visio_str = f"VIS:ON({n_visio})" if show_visio else "VIS:OFF"
+    box_str = "Box:ON" if show_boxes else "Box:OFF"
+    skel_str = "Skel:ON" if show_skeletons else "Skel:OFF"
+
+    text = (
+        f"Frame {frame_id + 1}/{n_frames}  |  {status}  |  "
+        f"{gt_str}  {visio_str}  {box_str}  {skel_str}  |  "
+        f"[G]T [V]ISIO [B]ox [S]kel [Space]Play [Q]uit"
+    )
+    cv2.putText(canvas, text, (8, 22), FONT, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
+
+    return canvas
+
+
+# ---------------------------------------------------------------------------
+# Trackbar callback
+# ---------------------------------------------------------------------------
+
+def _on_trackbar(val: int) -> None:
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Main viewer loop
+# ---------------------------------------------------------------------------
+
+def run_viewer(sequence: str, split: str, fps: int) -> None:
+    frames_dir = PROJECT_ROOT / "data" / "images" / split / sequence / "img1"
+    if not frames_dir.exists():
+        print(f"[ERROR] Frames directory not found: {frames_dir}")
+        return
+
+    frame_files = sorted(frames_dir.glob("*.jpg"))
+    n_frames = len(frame_files)
+    if n_frames == 0:
+        print(f"[ERROR] No .jpg frames found in: {frames_dir}")
+        return
+    print(f"[INFO] Found {n_frames} frames for sequence '{sequence}'")
+
+    gt_data, *_ = load_gt_data(sequence, split)
+    visio_data = load_visio_data(sequence, split)
+
+    print(f"[INFO] GT data: {len(gt_data)} frames, VISIO data: {len(visio_data)} frames")
+    print("[INFO] Opening viewer window ...")
+
+    win_name = f"BBox + Skeleton Viewer - {sequence} ({split})"
+    cv2.namedWindow(win_name, cv2.WINDOW_AUTOSIZE)
+    cv2.createTrackbar("Frame", win_name, 0, max(0, n_frames - 1), _on_trackbar)
+
+    current_frame = 0
+    playing = False
+    show_gt = True
+    show_visio = True
+    show_boxes = True
+    show_skeletons = True
+    delay_ms = max(1, int(1000 / fps))
+
+    cached_frame_id = -1
+    cached_img: Optional[np.ndarray] = None
+
+    while True:
+        # Check trackbar
+        tb_val = cv2.getTrackbarPos("Frame", win_name)
+        if tb_val != current_frame and not playing:
+            current_frame = tb_val
+
+        # Load image
+        if current_frame != cached_frame_id:
+            filename = f"{current_frame + 1:06d}.jpg"
+            img_path = frames_dir / filename
+            if img_path.exists():
+                cached_img = cv2.imread(str(img_path))
+            else:
+                cached_img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            cached_frame_id = current_frame
+
+        # Render
+        gt_entries = gt_data.get(current_frame, [])
+        visio_entries = visio_data.get(current_frame, [])
+
+        canvas = render_frame(
+            cached_img, gt_entries, visio_entries,
+            show_gt, show_visio, show_boxes, show_skeletons,
+        )
+        canvas = draw_hud(
+            canvas, current_frame, n_frames,
+            show_gt, show_visio, show_boxes, show_skeletons,
+            playing, len(gt_entries), len(visio_entries),
+        )
+
+        cv2.imshow(win_name, canvas)
+        cv2.setTrackbarPos("Frame", win_name, current_frame)
+
+        # Handle keys
+        key = cv2.waitKey(delay_ms if playing else 30) & 0xFF
+
+        if key == ord('q') or key == 27:   # q or Esc
+            break
+        elif key == ord(' '):
+            playing = not playing
+        elif key == ord('g'):
+            show_gt = not show_gt
+        elif key == ord('v'):
+            show_visio = not show_visio
+        elif key == ord('b'):
+            show_boxes = not show_boxes
+        elif key == ord('s'):
+            show_skeletons = not show_skeletons
+        elif key == 81 or key == 2:        # Left arrow
+            playing = False
+            current_frame = max(0, current_frame - 1)
+        elif key == 83 or key == 3:        # Right arrow
+            playing = False
+            current_frame = min(n_frames - 1, current_frame + 1)
+
+        # Advance if playing
+        if playing:
+            current_frame += 1
+            if current_frame >= n_frames:
+                current_frame = n_frames - 1
+                playing = False
+
+    cv2.destroyAllWindows()
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Overlay GT (blue) and VISIO (red) bounding boxes + skeletons on frames."
+    )
+    parser.add_argument("--sequence", required=True, help="Sequence name, e.g. ARG_CRO_220001")
+    parser.add_argument("--split", default="train", help="Data split (default: train)")
+    parser.add_argument("--fps", type=int, default=25, help="Playback FPS (default: 25)")
+    args = parser.parse_args()
+
+    run_viewer(args.sequence, args.split, args.fps)
+
+
+if __name__ == "__main__":
+    main()
