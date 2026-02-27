@@ -151,8 +151,9 @@ def smpl_forward_kinematics(
     """Compute SMPL 24 joint world positions from pose parameters.
 
     Uses smplx batch_rigid_transform for correct FK chain.
-    NOTE: body_pose is NEGATED because the FIFA challenge data stores rotations
-    in the inverse convention (child-to-parent) vs the standard SMPL FK.
+    NOTE: ARM joint body_pose rotations are NEGATED because the FIFA challenge
+    data uses inverse convention for upper-body joints. Leg/spine joints are
+    applied as-is to preserve correct knee/ankle articulation.
 
     Args:
         global_orient: (3,) axis-angle global rotation.
@@ -169,11 +170,16 @@ def smpl_forward_kinematics(
     if np.any(np.isnan(body_pose)) or np.any(np.isinf(body_pose)):
         body_pose = np.zeros(69, dtype=np.float32)
 
-    # Build rotation matrices: global_orient (unchanged) + body_pose (NEGATED)
+    # Build rotation matrices: global_orient (unchanged) + body_pose.
+    # ARM joints need NEGATED body_pose (FIFA data uses inverse convention for arms).
+    # Leg/spine joints use body_pose as-is.
+    ARM_JOINT_IDS = {13, 14, 16, 17, 18, 19, 20, 21, 22, 23}  # collars + arms + hands
     rot_mats = [rodrigues_rotation(global_orient)]
-    negated_bp = -body_pose
     for i in range(23):
-        rot_mats.append(rodrigues_rotation(negated_bp[i * 3:(i + 1) * 3]))
+        aa = body_pose[i * 3:(i + 1) * 3].copy()
+        if (i + 1) in ARM_JOINT_IDS:
+            aa = -aa
+        rot_mats.append(rodrigues_rotation(aa))
 
     rot_mats_t = torch.tensor(np.array(rot_mats), dtype=torch.float32).unsqueeze(0)
     J_t = torch.tensor(SMPL_REST_JOINTS, dtype=torch.float32).unsqueeze(0)
