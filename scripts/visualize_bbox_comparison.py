@@ -37,6 +37,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 DISPLAY_W = 1280
 DISPLAY_H = 720
+MINIMAP_H = 200
 
 GT_COLOR_BGR = (255, 100, 30)       # blue in BGR
 VISIO_COLOR_BGR = (40, 40, 220)     # red in BGR
@@ -123,6 +124,101 @@ SMPL_REST_JOINTS = np.array([
     [ 0.722,  0.305,  0.020],  # 22: L_hand
     [-0.722,  0.305,  0.020],  # 23: R_hand
 ], dtype=np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Pitch mini-map drawer (adapted from visio-tracking/scripts/visualize_homography.py)
+# ---------------------------------------------------------------------------
+
+class PitchDrawer:
+    """Draws a 2D soccer pitch with standard markings using OpenCV."""
+
+    PITCH_LENGTH = 105.0
+    PITCH_WIDTH = 68.0
+    PENALTY_AREA_LENGTH = 16.5
+    PENALTY_AREA_WIDTH = 40.32
+    GOAL_AREA_LENGTH = 5.5
+    GOAL_AREA_WIDTH = 18.32
+    CENTER_CIRCLE_RADIUS = 9.15
+    PENALTY_SPOT_DISTANCE = 11.0
+
+    def __init__(
+        self,
+        width: int = 600,
+        height: int = 400,
+        margin: int = 10,
+        line_color: Tuple[int, int, int] = (255, 255, 255),
+        bg_color: Tuple[int, int, int] = (34, 100, 34),
+        line_thickness: int = 1,
+    ):
+        self.width = width
+        self.height = height
+        self.margin = margin
+        self.line_color = line_color
+        self.bg_color = bg_color
+        self.line_thickness = line_thickness
+
+        self.scale_x = (width - 2 * margin) / self.PITCH_LENGTH
+        self.scale_y = (height - 2 * margin) / self.PITCH_WIDTH
+        self.offset_x = width / 2
+        self.offset_y = height / 2
+
+    def pitch_to_pixel(self, x: float, y: float) -> Tuple[int, int]:
+        """Convert pitch coords (meters, center=0) to pixel coords."""
+        return int(self.offset_x + x * self.scale_x), int(self.offset_y - y * self.scale_y)
+
+    def draw_pitch(self) -> np.ndarray:
+        """Draw empty pitch with markings. Returns BGR image."""
+        img = np.full((self.height, self.width, 3), self.bg_color, dtype=np.uint8)
+        half_l = self.PITCH_LENGTH / 2
+        half_w = self.PITCH_WIDTH / 2
+
+        # Outline
+        corners = [
+            self.pitch_to_pixel(-half_l, half_w),
+            self.pitch_to_pixel(half_l, half_w),
+            self.pitch_to_pixel(half_l, -half_w),
+            self.pitch_to_pixel(-half_l, -half_w),
+        ]
+        cv2.polylines(img, [np.array(corners)], True, self.line_color, self.line_thickness)
+
+        # Center line
+        cv2.line(img, self.pitch_to_pixel(0, half_w), self.pitch_to_pixel(0, -half_w),
+                 self.line_color, self.line_thickness)
+
+        # Center circle + spot
+        center = self.pitch_to_pixel(0, 0)
+        radius = int(self.CENTER_CIRCLE_RADIUS * self.scale_x)
+        cv2.circle(img, center, radius, self.line_color, self.line_thickness)
+        cv2.circle(img, center, 2, self.line_color, -1)
+
+        for side in [-1, 1]:
+            # Penalty area
+            pa_x1, pa_x2 = side * half_l, side * (half_l - self.PENALTY_AREA_LENGTH)
+            pa_y = self.PENALTY_AREA_WIDTH / 2
+            cv2.polylines(img, [np.array([
+                self.pitch_to_pixel(pa_x1, pa_y), self.pitch_to_pixel(pa_x2, pa_y),
+                self.pitch_to_pixel(pa_x2, -pa_y), self.pitch_to_pixel(pa_x1, -pa_y),
+            ])], False, self.line_color, self.line_thickness)
+
+            # Goal area
+            ga_x1, ga_x2 = side * half_l, side * (half_l - self.GOAL_AREA_LENGTH)
+            ga_y = self.GOAL_AREA_WIDTH / 2
+            cv2.polylines(img, [np.array([
+                self.pitch_to_pixel(ga_x1, ga_y), self.pitch_to_pixel(ga_x2, ga_y),
+                self.pitch_to_pixel(ga_x2, -ga_y), self.pitch_to_pixel(ga_x1, -ga_y),
+            ])], False, self.line_color, self.line_thickness)
+
+            # Penalty spot + arc
+            ps_x = side * (half_l - self.PENALTY_SPOT_DISTANCE)
+            cv2.circle(img, self.pitch_to_pixel(ps_x, 0), 2, self.line_color, -1)
+            arc_center = self.pitch_to_pixel(ps_x, 0)
+            arc_r = int(self.CENTER_CIRCLE_RADIUS * self.scale_x)
+            start_a, end_a = (-53, 53) if side == -1 else (127, 233)
+            cv2.ellipse(img, arc_center, (arc_r, arc_r), 0, start_a, end_a,
+                        self.line_color, self.line_thickness)
+
+        return img
 
 
 # ---------------------------------------------------------------------------
@@ -236,11 +332,14 @@ def load_visio_data(
         fid = int(frame_info["frame_id"])
         entries = []
         for det in frame_info.get("detections", []):
+            bp = det.get("bbox_pitch", {})
             entries.append({
                 "bbox": det["bbox"],
                 "track_id": int(det.get("track_id", -1)),
                 "confidence": float(det.get("confidence", 0.0)),
                 "keypoints": det.get("keypoints", []),
+                "pitch_x": bp.get("x_bottom_middle"),
+                "pitch_y": -bp["y_bottom_middle"] if "y_bottom_middle" in bp else None,
             })
         result[fid] = entries
     return result
@@ -516,10 +615,15 @@ def run_viewer(sequence: str, split: str, fps: int) -> None:
         return
     print(f"[INFO] Found {n_frames} frames for sequence '{sequence}'")
 
-    gt_data, *_ = load_gt_data(sequence, split)
+    gt_data, _K, _R, _t, _go, _bp, gt_transl = load_gt_data(sequence, split)
     visio_data = load_visio_data(sequence, split)
 
     print(f"[INFO] GT data: {len(gt_data)} frames, VISIO data: {len(visio_data)} frames")
+
+    # Pitch mini-map drawer — preserve 105:68 aspect ratio
+    pitch_map_w = int(MINIMAP_H * 105.0 / 68.0)
+    pitch_drawer = PitchDrawer(width=pitch_map_w, height=MINIMAP_H, margin=10)
+
     print("[INFO] Opening viewer window ...")
 
     win_name = f"BBox + Skeleton Viewer - {sequence} ({split})"
@@ -567,7 +671,43 @@ def run_viewer(sequence: str, split: str, fps: int) -> None:
             playing, len(gt_entries), len(visio_entries),
         )
 
-        cv2.imshow(win_name, canvas)
+        # --- Pitch mini-map ---
+        minimap = pitch_drawer.draw_pitch()
+
+        # GT positions (blue dots)
+        if show_gt and gt_transl is not None:
+            n_persons = gt_transl.shape[0]
+            for pid in range(n_persons):
+                tr = gt_transl[pid, current_frame]
+                if np.any(np.isnan(tr)):
+                    continue
+                px, py = pitch_drawer.pitch_to_pixel(tr[0], tr[1])
+                cv2.circle(minimap, (px, py), 5, GT_COLOR_BGR, -1, cv2.LINE_AA)
+                cv2.putText(minimap, str(pid), (px + 6, py + 3),
+                            FONT, 0.3, GT_COLOR_BGR, 1, cv2.LINE_AA)
+
+        # VISIO positions (red dots)
+        if show_visio:
+            for entry in visio_entries:
+                vx, vy = entry.get("pitch_x"), entry.get("pitch_y")
+                if vx is None or vy is None:
+                    continue
+                if abs(vx) > 55 or abs(vy) > 36:
+                    continue
+                px, py = pitch_drawer.pitch_to_pixel(vx, vy)
+                cv2.circle(minimap, (px, py), 5, VISIO_COLOR_BGR, -1, cv2.LINE_AA)
+                cv2.putText(minimap, f"T{entry['track_id']}", (px + 6, py + 3),
+                            FONT, 0.3, VISIO_COLOR_BGR, 1, cv2.LINE_AA)
+
+        # Center minimap on full-width black strip
+        minimap_strip = np.zeros((MINIMAP_H, DISPLAY_W, 3), dtype=np.uint8)
+        mx = (DISPLAY_W - minimap.shape[1]) // 2
+        minimap_strip[:, mx:mx + minimap.shape[1]] = minimap
+
+        # Stack video + minimap
+        full_canvas = np.vstack([canvas, minimap_strip])
+
+        cv2.imshow(win_name, full_canvas)
         cv2.setTrackbarPos("Frame", win_name, current_frame)
 
         # Handle keys

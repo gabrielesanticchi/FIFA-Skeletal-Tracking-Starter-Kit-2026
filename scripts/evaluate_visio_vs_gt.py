@@ -414,7 +414,7 @@ def evaluate_pitch_position(
             if bp is not None:
                 # bbox_pitch is a dict with x_bottom_middle, y_bottom_middle keys
                 if isinstance(bp, dict):
-                    visio_positions.append([bp["x_bottom_middle"], bp["y_bottom_middle"]])
+                    visio_positions.append([bp["x_bottom_middle"], -bp["y_bottom_middle"]])
                 else:
                     visio_positions.append(bp)
                 visio_bboxes.append(det["bbox"])
@@ -653,9 +653,9 @@ def visualize_pitch_positions(
                 bp = det["bbox_pitch"]
                 if bp is not None:
                     if isinstance(bp, dict):
-                        px, py = bp["x_bottom_middle"], bp["y_bottom_middle"]
+                        px, py = bp["x_bottom_middle"], -bp["y_bottom_middle"]
                     else:
-                        px, py = bp[0], bp[1]
+                        px, py = bp[0], -bp[1]
                     ax.plot(px, py, "rx", markersize=6, alpha=0.7)
 
         gt_patch = mpatches.Patch(color="green", label="GT")
