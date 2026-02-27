@@ -26,6 +26,8 @@ from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
+import torch
+from smplx.lbs import batch_rigid_transform
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -86,40 +88,44 @@ SMPL_SKELETON = [
     (2, 5), (5, 8), (8, 11),                       # right leg
 ]
 
-# SMPL joint parents for FK
-SMPL_JOINT_PARENTS = [-1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 12, 13, 14, 16, 17, 18, 19, 20, 21]
+# SMPL kinematic tree parents (index 0 = root, parent of root is itself for smplx convention)
+SMPL_PARENTS = torch.tensor(
+    [0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 12, 13, 14, 16, 17, 18, 19, 20, 21],
+    dtype=torch.long,
+)
 
-# SMPL base joint positions in T-pose (simplified template)
-SMPL_BASE_JOINTS = np.array([
-    [0.0, 0.0, 0.0],      # 0: pelvis
-    [-0.1, -0.05, 0.0],   # 1: left_hip
-    [0.1, -0.05, 0.0],    # 2: right_hip
-    [0.0, 0.1, 0.0],      # 3: spine1
-    [-0.1, -0.4, 0.0],    # 4: left_knee
-    [0.1, -0.4, 0.0],     # 5: right_knee
-    [0.0, 0.2, 0.0],      # 6: spine2
-    [-0.1, -0.75, 0.0],   # 7: left_ankle
-    [0.1, -0.75, 0.0],    # 8: right_ankle
-    [0.0, 0.3, 0.0],      # 9: spine3
-    [-0.1, -0.85, 0.1],   # 10: left_foot
-    [0.1, -0.85, 0.1],    # 11: right_foot
-    [0.0, 0.45, 0.0],     # 12: neck
-    [-0.15, 0.35, 0.0],   # 13: left_collar
-    [0.15, 0.35, 0.0],    # 14: right_collar
-    [0.0, 0.55, 0.0],     # 15: head
-    [-0.3, 0.3, 0.0],     # 16: left_shoulder
-    [0.3, 0.3, 0.0],      # 17: right_shoulder
-    [-0.5, 0.2, 0.0],     # 18: left_elbow
-    [0.5, 0.2, 0.0],      # 19: right_elbow
-    [-0.7, 0.15, 0.0],    # 20: left_wrist
-    [0.7, 0.15, 0.0],     # 21: right_wrist
-    [-0.8, 0.1, 0.0],     # 22: left_hand
-    [0.8, 0.1, 0.0],      # 23: right_hand
-])
+# SMPL mean-shape rest-pose joints in T-pose (Y-up body frame).
+# Arms perfectly horizontal (same Y as shoulders) per SMPL convention.
+SMPL_REST_JOINTS = np.array([
+    [ 0.000,  0.000,  0.000],  # 0:  pelvis
+    [-0.083, -0.091,  0.007],  # 1:  L_hip
+    [ 0.083, -0.091,  0.007],  # 2:  R_hip
+    [ 0.000,  0.063, -0.028],  # 3:  spine1
+    [-0.087, -0.465, -0.004],  # 4:  L_knee
+    [ 0.087, -0.465, -0.004],  # 5:  R_knee
+    [ 0.000,  0.141, -0.022],  # 6:  spine2
+    [-0.083, -0.849, -0.016],  # 7:  L_ankle
+    [ 0.083, -0.849, -0.016],  # 8:  R_ankle
+    [ 0.000,  0.239,  0.003],  # 9:  spine3
+    [-0.083, -0.896,  0.098],  # 10: L_foot
+    [ 0.083, -0.896,  0.098],  # 11: R_foot
+    [ 0.000,  0.337, -0.017],  # 12: neck
+    [-0.059,  0.303,  0.005],  # 13: L_collar
+    [ 0.059,  0.303,  0.005],  # 14: R_collar
+    [ 0.000,  0.451,  0.020],  # 15: head
+    [-0.182,  0.308, -0.016],  # 16: L_shoulder
+    [ 0.182,  0.308, -0.016],  # 17: R_shoulder
+    [-0.434,  0.305, -0.024],  # 18: L_elbow
+    [ 0.434,  0.305, -0.024],  # 19: R_elbow
+    [-0.670,  0.306, -0.010],  # 20: L_wrist
+    [ 0.670,  0.306, -0.010],  # 21: R_wrist
+    [-0.722,  0.305,  0.020],  # 22: L_hand
+    [ 0.722,  0.305,  0.020],  # 23: R_hand
+], dtype=np.float32)
 
 
 # ---------------------------------------------------------------------------
-# SMPL Forward Kinematics
+# SMPL Forward Kinematics (using smplx batch_rigid_transform)
 # ---------------------------------------------------------------------------
 
 def rodrigues_rotation(axis_angle: np.ndarray) -> np.ndarray:
@@ -144,6 +150,10 @@ def smpl_forward_kinematics(
 ) -> np.ndarray:
     """Compute SMPL 24 joint world positions from pose parameters.
 
+    Uses smplx batch_rigid_transform for correct FK chain.
+    NOTE: body_pose is NEGATED because the FIFA challenge data stores rotations
+    in the inverse convention (child-to-parent) vs the standard SMPL FK.
+
     Args:
         global_orient: (3,) axis-angle global rotation.
         body_pose: (69,) = 23 joints x 3 axis-angle.
@@ -153,48 +163,26 @@ def smpl_forward_kinematics(
         (24, 3) joint positions in world coordinates.
     """
     if np.any(np.isnan(transl)) or np.any(np.isinf(transl)):
-        transl = np.zeros(3)
+        transl = np.zeros(3, dtype=np.float32)
     if np.any(np.isnan(global_orient)) or np.any(np.isinf(global_orient)):
-        global_orient = np.zeros(3)
+        global_orient = np.zeros(3, dtype=np.float32)
     if np.any(np.isnan(body_pose)) or np.any(np.isinf(body_pose)):
-        body_pose = np.zeros(69)
+        body_pose = np.zeros(69, dtype=np.float32)
 
-    local_rots = [np.eye(3)] * 24
-    local_rots[0] = rodrigues_rotation(global_orient)
-    for i in range(1, 24):
-        idx = (i - 1) * 3
-        if idx + 2 < len(body_pose):
-            local_rots[i] = rodrigues_rotation(body_pose[idx:idx + 3])
+    # Build rotation matrices: global_orient (unchanged) + body_pose (NEGATED)
+    rot_mats = [rodrigues_rotation(global_orient)]
+    negated_bp = -body_pose
+    for i in range(23):
+        rot_mats.append(rodrigues_rotation(negated_bp[i * 3:(i + 1) * 3]))
 
-    world_joints = np.zeros((24, 3))
-    world_rots = [np.eye(3)] * 24
+    rot_mats_t = torch.tensor(np.array(rot_mats), dtype=torch.float32).unsqueeze(0)
+    J_t = torch.tensor(SMPL_REST_JOINTS, dtype=torch.float32).unsqueeze(0)
 
-    for i in range(24):
-        parent = SMPL_JOINT_PARENTS[i]
-        if parent == -1:
-            world_rots[i] = local_rots[i]
-            world_joints[i] = transl + world_rots[i] @ SMPL_BASE_JOINTS[i]
-        else:
-            world_rots[i] = world_rots[parent] @ local_rots[i]
-            local_offset = SMPL_BASE_JOINTS[i] - SMPL_BASE_JOINTS[parent]
-            world_joints[i] = world_joints[parent] + world_rots[parent] @ local_offset
+    with torch.no_grad():
+        posed_joints, _ = batch_rigid_transform(rot_mats_t, J_t, SMPL_PARENTS)
 
-    return world_joints
-
-
-def project_world_to_pixel(
-    point_world: np.ndarray,
-    R: np.ndarray,
-    t: np.ndarray,
-    K: np.ndarray,
-) -> Tuple[float, float]:
-    """Project a 3D world point to pixel coordinates (u, v)."""
-    p_cam = R @ point_world + t
-    if p_cam[2] <= 0:
-        return float("nan"), float("nan")
-    u = K[0, 0] * (p_cam[0] / p_cam[2]) + K[0, 2]
-    v = K[1, 1] * (p_cam[1] / p_cam[2]) + K[1, 2]
-    return float(u), float(v)
+    joints_3d = posed_joints[0].numpy() + transl
+    return joints_3d
 
 
 def project_joints_to_2d(
