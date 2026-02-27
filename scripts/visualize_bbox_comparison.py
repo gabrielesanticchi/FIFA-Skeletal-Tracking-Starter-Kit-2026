@@ -95,32 +95,33 @@ SMPL_PARENTS = torch.tensor(
 )
 
 # SMPL mean-shape rest-pose joints in T-pose (Y-up body frame).
-# Arms perfectly horizontal (same Y as shoulders) per SMPL convention.
+# X-axis is NEGATED vs canonical SMPL to match the FIFA challenge data convention
+# (left/right mirror correction). Arms horizontal per SMPL convention.
 SMPL_REST_JOINTS = np.array([
     [ 0.000,  0.000,  0.000],  # 0:  pelvis
-    [-0.083, -0.091,  0.007],  # 1:  L_hip
-    [ 0.083, -0.091,  0.007],  # 2:  R_hip
+    [ 0.083, -0.091,  0.007],  # 1:  L_hip
+    [-0.083, -0.091,  0.007],  # 2:  R_hip
     [ 0.000,  0.063, -0.028],  # 3:  spine1
-    [-0.087, -0.465, -0.004],  # 4:  L_knee
-    [ 0.087, -0.465, -0.004],  # 5:  R_knee
+    [ 0.087, -0.465, -0.004],  # 4:  L_knee
+    [-0.087, -0.465, -0.004],  # 5:  R_knee
     [ 0.000,  0.141, -0.022],  # 6:  spine2
-    [-0.083, -0.849, -0.016],  # 7:  L_ankle
-    [ 0.083, -0.849, -0.016],  # 8:  R_ankle
+    [ 0.083, -0.849, -0.016],  # 7:  L_ankle
+    [-0.083, -0.849, -0.016],  # 8:  R_ankle
     [ 0.000,  0.239,  0.003],  # 9:  spine3
-    [-0.083, -0.896,  0.098],  # 10: L_foot
-    [ 0.083, -0.896,  0.098],  # 11: R_foot
+    [ 0.083, -0.896,  0.098],  # 10: L_foot
+    [-0.083, -0.896,  0.098],  # 11: R_foot
     [ 0.000,  0.337, -0.017],  # 12: neck
-    [-0.059,  0.303,  0.005],  # 13: L_collar
-    [ 0.059,  0.303,  0.005],  # 14: R_collar
+    [ 0.059,  0.303,  0.005],  # 13: L_collar
+    [-0.059,  0.303,  0.005],  # 14: R_collar
     [ 0.000,  0.451,  0.020],  # 15: head
-    [-0.182,  0.308, -0.016],  # 16: L_shoulder
-    [ 0.182,  0.308, -0.016],  # 17: R_shoulder
-    [-0.434,  0.305, -0.024],  # 18: L_elbow
-    [ 0.434,  0.305, -0.024],  # 19: R_elbow
-    [-0.670,  0.306, -0.010],  # 20: L_wrist
-    [ 0.670,  0.306, -0.010],  # 21: R_wrist
-    [-0.722,  0.305,  0.020],  # 22: L_hand
-    [ 0.722,  0.305,  0.020],  # 23: R_hand
+    [ 0.182,  0.308, -0.016],  # 16: L_shoulder
+    [-0.182,  0.308, -0.016],  # 17: R_shoulder
+    [ 0.434,  0.305, -0.024],  # 18: L_elbow
+    [-0.434,  0.305, -0.024],  # 19: R_elbow
+    [ 0.670,  0.306, -0.010],  # 20: L_wrist
+    [-0.670,  0.306, -0.010],  # 21: R_wrist
+    [ 0.722,  0.305,  0.020],  # 22: L_hand
+    [-0.722,  0.305,  0.020],  # 23: R_hand
 ], dtype=np.float32)
 
 
@@ -151,9 +152,8 @@ def smpl_forward_kinematics(
     """Compute SMPL 24 joint world positions from pose parameters.
 
     Uses smplx batch_rigid_transform for correct FK chain.
-    NOTE: ARM joint body_pose rotations are NEGATED because the FIFA challenge
-    data uses inverse convention for upper-body joints. Leg/spine joints are
-    applied as-is to preserve correct knee/ankle articulation.
+    The rest-pose joints (SMPL_REST_JOINTS) have X-negated coordinates to match
+    the FIFA challenge data convention. No body_pose negation is needed.
 
     Args:
         global_orient: (3,) axis-angle global rotation.
@@ -170,15 +170,9 @@ def smpl_forward_kinematics(
     if np.any(np.isnan(body_pose)) or np.any(np.isinf(body_pose)):
         body_pose = np.zeros(69, dtype=np.float32)
 
-    # Build rotation matrices: global_orient (unchanged) + body_pose.
-    # ARM joints need NEGATED body_pose (FIFA data uses inverse convention for arms).
-    # Leg/spine joints use body_pose as-is.
-    ARM_JOINT_IDS = {13, 14, 16, 17, 18, 19, 20, 21, 22, 23}  # collars + arms + hands
     rot_mats = [rodrigues_rotation(global_orient)]
     for i in range(23):
-        aa = body_pose[i * 3:(i + 1) * 3].copy()
-        if (i + 1) in ARM_JOINT_IDS:
-            aa = -aa
+        aa = body_pose[i * 3:(i + 1) * 3]
         rot_mats.append(rodrigues_rotation(aa))
 
     rot_mats_t = torch.tensor(np.array(rot_mats), dtype=torch.float32).unsqueeze(0)

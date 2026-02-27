@@ -98,6 +98,40 @@ The starter kit's baseline (`main.py`, `lib/`) is kept for reference but is **no
 - **AWS**: Training videos and 2025 data on `s3://visio-datasets/fifa-skeletal-tracking-light-2025/`
 - **HuggingFace**: 2026 challenge data at `tijiang13/FIFA-Skeletal-Tracking-Light-2026`
 
+## SMPL Forward Kinematics (FIFA Data Convention)
+
+The FIFA challenge train split provides SMPL pose parameters (`global_orient`, `body_pose`, `transl`, `betas`) per player per frame. To compute 3D joint positions from these:
+
+**Key finding**: The FIFA SMPL data uses a **negated X-axis** convention compared to canonical SMPL. The fix is to negate the X coordinate in the rest-pose joint template (`SMPL_REST_JOINTS`). With X-negated rest joints, **no body_pose negation is needed** — all rotations are applied as-is.
+
+- **FK implementation**: Uses `smplx.lbs.batch_rigid_transform` with a 24-joint kinematic tree and anthropometric rest-pose joint positions (X-negated)
+- **Projection**: World joints → camera coords via `R @ joints.T + t` → pixel coords via `K`
+- **Train split camera data**: Unlike val/test (frame 0 only), train split has `R` and `t` for ALL frames — shape `(N_frames, 3, 3)` and `(N_frames, 3)` respectively
+
+**What did NOT work** (debugging history):
+- Approximate rest-pose joints with canonical X → left-right mirrored skeletons
+- Negating all body_pose rotations → inverted knees during running
+- Negating only arm body_pose → arms correct but still mirrored
+
+## Evaluation Results (ARG_CRO_220001, Train Split)
+
+| Metric | Value |
+|--------|-------|
+| Detection Mean IoU | 0.723 |
+| Detection F1 | 0.931 |
+| Pitch Position Mean Error | 20.11m (calibration issue) |
+| Pose PCK@10px | 48.7% |
+| Pose PCK@20px | 90.3% |
+
+## Scripts
+
+| Script | Purpose |
+|--------|---------|
+| `scripts/extract_frames.py` | Extract MP4 frames to VISIO format (`img1/000001.jpg`) |
+| `scripts/run_visio_on_fifa.py` | Run VISIO pipeline (det+track+calib+pose) on FIFA data |
+| `scripts/evaluate_visio_vs_gt.py` | Compare VISIO output vs GT (IoU, pitch error, PCK) |
+| `scripts/visualize_bbox_comparison.py` | OpenCV GUI: GT (blue) vs VISIO (red) bboxes + skeletons |
+
 ## What We Need To Build
 
 1. **Adapt VISIO pipeline to FIFA challenge format**: Wire our detection + tracking + calibration + pose stages to consume the FIFA data format (camera NPZ, video MP4) and produce the submission format (per-sequence NPZ with 15 keypoints in world coords)
