@@ -119,9 +119,19 @@ The FIFA challenge train split provides SMPL pose parameters (`global_orient`, `
 |--------|-------|
 | Detection Mean IoU | 0.723 |
 | Detection F1 | 0.931 |
-| Pitch Position Mean Error | 20.11m (calibration issue) |
+| Pitch Position Mean Error | 1.18m (median 0.88m) |
 | Pose PCK@10px | 48.7% |
 | Pose PCK@20px | 90.3% |
+
+**Note**: VISIO homography Y-axis is negated relative to FIFA GT convention. Always negate `bbox_pitch.y_bottom_middle` when comparing to GT.
+
+## Scanning Analysis
+
+Extracts head scanning behavior from SMPL pose parameters using trunk-relative head yaw (spine3 → head rotation chain). Uses `smplx.lbs.batch_rigid_transform` to get world rotation matrices per joint (the `A` return value), then decomposes relative head rotation into Euler angles.
+
+- **Scan detection**: Savitzky-Golay smoothing + `scipy.signal.find_peaks` on yaw signal, threshold ≥15 deg amplitude
+- **Output**: `outputs/scanning/{sequence}/` — JSON metrics + matplotlib plots (yaw time-series, frequency bar chart, amplitude histogram, pitch arrows)
+- **GUI integration**: Green circle indicators on GT bboxes during scan events, toggled with `C` key
 
 ## Scripts
 
@@ -130,7 +140,8 @@ The FIFA challenge train split provides SMPL pose parameters (`global_orient`, `
 | `scripts/extract_frames.py` | Extract MP4 frames to VISIO format (`img1/000001.jpg`) |
 | `scripts/run_visio_on_fifa.py` | Run VISIO pipeline (det+track+calib+pose) on FIFA data |
 | `scripts/evaluate_visio_vs_gt.py` | Compare VISIO output vs GT (IoU, pitch error, PCK) |
-| `scripts/visualize_bbox_comparison.py` | OpenCV GUI: GT (blue) vs VISIO (red) bboxes + skeletons |
+| `scripts/visualize_bbox_comparison.py` | OpenCV GUI: GT (blue) vs VISIO (red) bboxes + skeletons + scan indicators |
+| `scripts/analyze_scanning.py` | Scanning analysis: head yaw extraction + scan event detection |
 
 ## What We Need To Build
 

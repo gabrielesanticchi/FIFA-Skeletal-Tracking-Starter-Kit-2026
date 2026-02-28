@@ -13,6 +13,7 @@ Controls:
     V                    : toggle VISIO boxes + skeleton
     B                    : toggle bounding boxes on/off
     S                    : toggle skeletons on/off
+    C                    : toggle scan event indicators on/off
     Q / Esc              : quit
     Trackbar             : scrub to any frame
 """
@@ -41,6 +42,8 @@ MINIMAP_H = 200
 
 GT_COLOR_BGR = (255, 100, 30)       # blue in BGR
 VISIO_COLOR_BGR = (40, 40, 220)     # red in BGR
+SCAN_COLOR_BGR = (50, 220, 50)      # green in BGR
+SCAN_CIRCLE_RADIUS = 12
 BOX_THICKNESS = 2
 SKELETON_THICKNESS = 2
 JOINT_RADIUS = 3
@@ -430,6 +433,42 @@ def load_gt_data(
     return result, K_all, R_all, t_all, global_orient, body_pose, transl
 
 
+def load_scan_events(sequence: str) -> Dict[int, set]:
+    """Load scanning events and build frame→set(person_id) lookup.
+
+    Reads from outputs/scanning/{sequence}/scanning_metrics.json.
+    A scan event activates a window of ±5 frames around the peak frame.
+
+    Returns:
+        Dict mapping frame_id -> set of person_ids actively scanning.
+    """
+    metrics_path = PROJECT_ROOT / "outputs" / "scanning" / sequence / "scanning_metrics.json"
+    if not metrics_path.exists():
+        print(f"[WARN] No scanning data found: {metrics_path}")
+        print("       Run: python scripts/analyze_scanning.py --sequence {sequence} --split train")
+        return {}
+
+    with open(metrics_path) as f:
+        data = json.load(f)
+
+    SCAN_WINDOW = 5  # frames before/after peak to highlight
+    frame_scanners: Dict[int, set] = {}
+
+    for event in data.get("events", []):
+        pid = event["player_id"]
+        peak = event["frame"]
+        for fid in range(peak - SCAN_WINDOW, peak + SCAN_WINDOW + 1):
+            if fid < 0:
+                continue
+            if fid not in frame_scanners:
+                frame_scanners[fid] = set()
+            frame_scanners[fid].add(pid)
+
+    print(f"[INFO] Loaded scanning events: {len(data.get('events', []))} events, "
+          f"{len(frame_scanners)} frames with active scans")
+    return frame_scanners
+
+
 # ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
@@ -502,8 +541,10 @@ def render_frame(
     show_visio: bool,
     show_boxes: bool,
     show_skeletons: bool,
+    show_scans: bool = False,
+    scanning_pids: Optional[set] = None,
 ) -> np.ndarray:
-    """Draw bboxes and skeletons on image and resize to display dimensions."""
+    """Draw bboxes, skeletons, and scan indicators on image."""
     orig_h, orig_w = img.shape[:2]
     scale = min(DISPLAY_W / orig_w, DISPLAY_H / orig_h)
     new_w = int(orig_w * scale)
@@ -526,6 +567,8 @@ def render_frame(
             int(y2 * scale) + y_off,
         )
 
+    scanning_set = scanning_pids or set()
+
     # Draw GT (blue)
     if show_gt:
         for entry in gt_entries:
@@ -537,6 +580,16 @@ def render_frame(
 
             if show_skeletons and entry.get("joints_2d") is not None:
                 draw_smpl_skeleton(canvas, entry["joints_2d"], GT_COLOR_BGR, scale, x_off, y_off)
+
+            # Scan indicator: green circle at bottom-center of bbox
+            if show_scans and entry["person_id"] in scanning_set:
+                bx1, by1, bx2, by2 = sc(entry["bbox"])
+                cx = (bx1 + bx2) // 2
+                cy = by2 + SCAN_CIRCLE_RADIUS + 2
+                cv2.circle(canvas, (cx, cy), SCAN_CIRCLE_RADIUS, SCAN_COLOR_BGR, 2, cv2.LINE_AA)
+                cv2.circle(canvas, (cx, cy), 3, SCAN_COLOR_BGR, -1, cv2.LINE_AA)
+                cv2.putText(canvas, "SCAN", (cx - 16, cy - SCAN_CIRCLE_RADIUS - 4),
+                            FONT, 0.35, SCAN_COLOR_BGR, 1, cv2.LINE_AA)
 
     # Draw VISIO (red)
     if show_visio:
@@ -565,9 +618,11 @@ def draw_hud(
     show_visio: bool,
     show_boxes: bool,
     show_skeletons: bool,
+    show_scans: bool,
     playing: bool,
     n_gt: int,
     n_visio: int,
+    n_scanning: int = 0,
 ) -> np.ndarray:
     """Draw status bar at top of canvas."""
     overlay = canvas.copy()
@@ -579,13 +634,14 @@ def draw_hud(
     visio_str = f"VIS:ON({n_visio})" if show_visio else "VIS:OFF"
     box_str = "Box:ON" if show_boxes else "Box:OFF"
     skel_str = "Skel:ON" if show_skeletons else "Skel:OFF"
+    scan_str = f"Scan:ON({n_scanning})" if show_scans else "Scan:OFF"
 
     text = (
         f"Frame {frame_id + 1}/{n_frames}  |  {status}  |  "
-        f"{gt_str}  {visio_str}  {box_str}  {skel_str}  |  "
-        f"[G]T [V]ISIO [B]ox [S]kel [Space]Play [Q]uit"
+        f"{gt_str}  {visio_str}  {box_str}  {skel_str}  {scan_str}  |  "
+        f"[G]T [V]ISIO [B]ox [S]kel [C]scan [Space]Play [Q]uit"
     )
-    cv2.putText(canvas, text, (8, 22), FONT, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
+    cv2.putText(canvas, text, (8, 22), FONT, 0.42, (200, 200, 200), 1, cv2.LINE_AA)
 
     return canvas
 
@@ -617,6 +673,7 @@ def run_viewer(sequence: str, split: str, fps: int) -> None:
 
     gt_data, _K, _R, _t, _go, _bp, gt_transl = load_gt_data(sequence, split)
     visio_data = load_visio_data(sequence, split)
+    scan_events = load_scan_events(sequence)
 
     print(f"[INFO] GT data: {len(gt_data)} frames, VISIO data: {len(visio_data)} frames")
 
@@ -636,6 +693,7 @@ def run_viewer(sequence: str, split: str, fps: int) -> None:
     show_visio = True
     show_boxes = True
     show_skeletons = True
+    show_scans = bool(scan_events)  # on by default if data exists
     delay_ms = max(1, int(1000 / fps))
 
     cached_frame_id = -1
@@ -660,15 +718,18 @@ def run_viewer(sequence: str, split: str, fps: int) -> None:
         # Render
         gt_entries = gt_data.get(current_frame, [])
         visio_entries = visio_data.get(current_frame, [])
+        scanning_pids = scan_events.get(current_frame, set())
 
         canvas = render_frame(
             cached_img, gt_entries, visio_entries,
             show_gt, show_visio, show_boxes, show_skeletons,
+            show_scans, scanning_pids,
         )
         canvas = draw_hud(
             canvas, current_frame, n_frames,
             show_gt, show_visio, show_boxes, show_skeletons,
-            playing, len(gt_entries), len(visio_entries),
+            show_scans, playing, len(gt_entries), len(visio_entries),
+            len(scanning_pids),
         )
 
         # --- Pitch mini-map ---
@@ -725,6 +786,8 @@ def run_viewer(sequence: str, split: str, fps: int) -> None:
             show_boxes = not show_boxes
         elif key == ord('s'):
             show_skeletons = not show_skeletons
+        elif key == ord('c'):
+            show_scans = not show_scans
         elif key == 81 or key == 2:        # Left arrow
             playing = False
             current_frame = max(0, current_frame - 1)
