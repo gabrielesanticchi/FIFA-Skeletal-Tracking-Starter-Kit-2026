@@ -303,39 +303,6 @@ Upload `outputs/submission_val.zip` to the [Validation Benchmark](https://www.co
 
 ---
 
-## Differences from the 2025 Edition
-
-The 2026 challenge introduces several changes compared to the 2025 FIFA Skeletal Tracking Challenge:
-
-### Dataset Scope
-
-| Aspect | 2025 | 2026 |
-|--------|------|------|
-| Total sequences | 104 (89 train + 8 test + 7 challenge) | 20 (6 val + 14 test) |
-| Splits | train / test / challenge | val / test |
-| Training data with GT poses | 89 sequences (SMPL) | None — no training split |
-
-The 2026 edition removes the large training set with ground-truth SMPL poses. Participants no longer have access to supervised training data with 3D annotations, making the challenge more focused on **zero-shot / self-supervised approaches** and camera pose estimation.
-
-### Data Format Changes
-
-| Aspect | 2025 | 2026 |
-|--------|------|------|
-| Bounding boxes | Single `boxes.npz` (all sequences) | Per-sequence `boxes/{seq}.npy` |
-| 2D skeletons | Single `skel_2d.npz` | Per-sequence `skel_2d/{seq}.npy` |
-| 3D skeletons | Single `skel_3d.npz` | Per-sequence `skel_3d/{seq}.npy` |
-| Videos | Organized in `train_data/`, `test_data/`, `challenge_data/` subdirs | Flat `videos/{seq}.mp4` |
-| SMPL poses | 89 `.npz` files in `poses/` | Not provided |
-| Tracking data | 89 `.parquet` files in `tracking/` | Not provided |
-
-### Skeleton Extraction
-
-| Aspect | 2025 | 2026 |
-|--------|------|------|
-| Model | 4D-Humans (HMR2.0) | SAM-3D-body (DINOv3 backbone) |
-| Output | SMPL parameters + derived skeletons | Direct 2D/3D keypoint estimation |
-| Keypoints | SMPL 24-joint + nose = 25 (BODY_25) | SAM3D 70-joint → converted to BODY_25 (25) |
-
 ### Sequence Overlap
 
 The 6 validation sequences in 2026 correspond to 6 of the 7 challenge sequences from 2025 (excluding `CRO_MOR_182145`, which moved to the 2026 test set). The 14 test sequences in 2026 are a subset of the 2025 training sequences, meaning ground-truth SMPL poses from 2025 are theoretically available for those — though the 2026 challenge does not provide them.
