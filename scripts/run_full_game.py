@@ -20,12 +20,16 @@ Usage:
 
     # Compare PnP vs baseline ray-casting
     python scripts/run_full_game.py --split val --sequence ARG_CRO_225412 --compare
+
+    # Custom output directory (overrides timestamped default)
+    python scripts/run_full_game.py --split val --output-dir outputs/my_experiment
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -34,6 +38,14 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from full_game.pipeline import FullGamePipeline
+
+
+def _make_output_dir(base: Path | None) -> Path:
+    """Create a timestamped output directory: outputs/YYYYMMDD_HHMMSS/full_game."""
+    if base is not None:
+        return base
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return PROJECT_ROOT / "outputs" / timestamp / "full_game"
 
 
 def main() -> None:
@@ -77,14 +89,18 @@ def main() -> None:
         help="Camera refinement interval cap (default: 1)",
     )
     parser.add_argument(
-        "--output-dir", type=Path, default=PROJECT_ROOT / "outputs" / "full_game",
-        help="Output directory (default: outputs/full_game/)",
+        "--output-dir", type=Path, default=None,
+        help="Output directory (default: outputs/YYYYMMDD_HHMMSS/full_game/)",
     )
     parser.add_argument(
         "--compare", action="store_true",
         help="Also run baseline ray-casting and compare metrics",
     )
     args = parser.parse_args()
+
+    output_dir = _make_output_dir(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Output directory: {output_dir}")
 
     pipeline = FullGamePipeline(
         use_ground_constraint=not args.no_ground_constraint,
@@ -108,7 +124,7 @@ def main() -> None:
 
         # Package submission
         zip_path = FullGamePipeline.package_submission(
-            solutions, split, args.output_dir,
+            solutions, split, output_dir,
         )
         print(f"\nSubmission ready: {zip_path}")
         print(f"  Size: {zip_path.stat().st_size / 1024:.1f} KB")
@@ -116,7 +132,7 @@ def main() -> None:
 
         # Save per-sequence NPZ for inspection
         for seq_name, pred in solutions.items():
-            seq_path = args.output_dir / split / f"{seq_name}.npy"
+            seq_path = output_dir / split / f"{seq_name}.npy"
             seq_path.parent.mkdir(parents=True, exist_ok=True)
             np.save(seq_path, pred)
             print(f"  Saved: {seq_path}")
