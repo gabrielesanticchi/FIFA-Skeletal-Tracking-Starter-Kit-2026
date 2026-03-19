@@ -20,3 +20,5 @@ data/tracking/
 # Output artifacts
 output/
 outputs/
+data/CLAUDE.md
+docs/CLAUDE.md
