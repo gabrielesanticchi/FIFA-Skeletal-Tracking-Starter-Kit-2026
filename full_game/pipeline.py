@@ -24,7 +24,13 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from evaluation.constants import OPENPOSE_TO_OURS
-from full_game.pnp_lifter import PnPLifter
+# PnPLifter lives in visio-tracking; add its path if needed
+import sys as _sys
+from pathlib import Path as _Path
+_VT = _Path(__file__).resolve().parents[1].parent / 'visio-tracking'
+if _VT.exists() and str(_VT) not in _sys.path:
+    _sys.path.insert(0, str(_VT))
+from src.models.camera_pose.pnp_lifter import PnPLifter
 from lib.camera_tracker import CameraTracker, CameraTrackerOptions
 from lib.postprocess import smoothen
 

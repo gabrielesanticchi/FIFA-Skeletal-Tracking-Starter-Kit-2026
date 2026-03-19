@@ -1,4 +1,4 @@
-# FIFA Skeletal Tracking 2026 — Pipeline Milestones
+# FIFA Skeletal Tracking 2026 — Milestones
 
 ## M1: Evaluation Framework
 **Status**: Done
@@ -7,111 +7,59 @@
 - Codabench-compatible metrics: Global MPJPE, Local MPJPE, Total Score
 - Sanity (MPJPE=0) and roundtrip (3D→2D→3D) evaluation modes
 
-## M2: VISIO Pipeline Integration (Preliminary)
+## M2: Pipeline Integration
 **Status**: Done
-- Detection (RT-DETR v2) + Tracking (ByteTrack) + Calibration (NBJW) + Pose (ViTPose) on FIFA data
-- Evaluation: Detection F1=0.931, Pitch error=1.18m, PCK@20px=90.3%
-- Y-axis sign convention fix between VISIO and FIFA GT
+- Full inference pipeline running on SageMaker GPU instances (ml.g4dn.xlarge)
+- Docker-containerized: build, push to ECR, batch processing via SageMaker Processing Jobs
+- Stages: detection → tracking → calibration → pose → camera pose estimation → 2D→3D lifting
+- Per-sequence output: detection JSON with bboxes, track IDs, 2D keypoints, camera pose, 3D joints
 
-## M3: PnP-based 3D Skeleton Lifting
-**Status**: Done — migrated to visio-tracking
-- `cv2.solvePnP` treats camera-relative 3D skeleton as rigid shape, all joints vote together
-- SQPNP → EPnP → Iterative fallback chain + RANSAC + ground-plane constraint
-- Synthetic roundtrip: 0.00cm error without ground constraint, 7.89cm with
-- **Migrated to**: `visio-tracking/src/models/camera_pose/pnp_lifter.py`
+## M3: Full Inference on Val + Test
+**Status**: Done (20/20 sequences)
+- All 6 val + 14 test sequences processed on SageMaker
+- Results on S3: `s3://visio-datasets/fifa-skeletal-tracking-light-2025/processing/results/20260318_104226/`
+- ~4–15 min per clip depending on length (569–4275 frames)
 
-## M4: Camera Pose Estimation Stage
-**Status**: Done — integrated in visio-tracking pipeline
-- PnP from NBJW calibration keypoints + known 3D world coords
-- Two-pass: PnP on keyframes → SLERP/linear interpolation for non-keyframes
-- **Critical finding**: SoccerNet/NBJW Y-axis is negated vs FIFA GT (`flip_y=True`)
-- Evaluation on ARG_CRO_220001 (1032 frames):
+## M4: Evaluation Against GT
 
-| Metric | PnP Keyframes (42) | Interpolated (990) | All (1032) |
-|--------|--------------------|--------------------|------------|
-| Rotation error | 0.38° mean | 0.37° mean | **0.37° mean** |
-| Camera position | 0.47m mean | 0.44m mean | **0.44m mean** |
-| Pitch reproj | 4.4px mean | — | **7.9px mean** |
+### Detection Quality (IoU vs GT boxes — val + test)
 
-## M5: VideoPose3D Integration (2D→3D Lifting)
-**Status**: Done — integrated in visio-tracking
-- Takes COCO-17 2D keypoints from ViTPose → outputs H36M-17 3D camera-relative joints
-- Pretrained checkpoint `pretrained_h36m_detectron_coco.bin` (243-frame receptive field)
-- Temporal model with test-time augmentation (horizontal flip + average)
-- Runs on CPU: 1032 frames × 47 tracks in 6.2s
-- **Key finding**: VideoPose3D output is root-relative and ~40% undersized vs real metric scale
-  → PnP lifter places people too close. Hybrid approach: ray-cast for position, VideoPose3D for body shape.
+| Split | Sequences | Frames | Detections | Mean IoU | Matches |
+|-------|-----------|--------|------------|----------|---------|
+| val | 6 | 5,173 | 93,095 | 0.746 | 70,419 |
+| test | 14 | 25,700 | 587,022 | 0.754 | 457,688 |
+| **Total** | **20** | **30,873** | **680,117** | **0.753** | **528,107** |
 
-## M6: End-to-End Pipeline Evaluation on Train
-**Status**: Done
-- Full pipeline: VISIO (det+track+calib+pose) → Camera Pose (PnP) → VideoPose3D → Ray-cast → World
-- Evaluated on ARG_CRO_220001 (1032 frames, train GT)
+### Camera Pose Accuracy (train GT — per-frame R, t available)
 
-| Component | Metric | Value |
-|-----------|--------|-------|
-| Detection | F1 | 0.931 |
-| Detection | Mean IoU | 0.723 |
-| Camera Pose | Rotation error | 0.37° mean |
-| Camera Pose | Position error | 0.44m mean |
-| Pitch Position | Ray-cast error | **0.96m mean, 0.71m median** |
-| Coverage | Matched detections | 99% (20,899/21,111) |
-| Total time | CPU (1032 frames) | ~7s |
+| Sequence | Keyframes | Rotation Error | Position Error |
+|----------|-----------|---------------|----------------|
+| ARG_CRO_220001 | 42 | 0.38° mean | 0.49m mean |
+| ARG_CRO_221101 | 48 | 0.64° mean | 0.54m mean |
+| ARG_CRO_222547 | 41 | 0.36° mean | 0.80m mean |
+
+### Pitch Position Accuracy (train GT — tracking positions)
+
+| Sequence | Matched | Mean Error | Median Error | P90 |
+|----------|---------|------------|--------------|-----|
+| ARG_CRO_220001 | 20,920 | 1.12m | 0.83m | 1.84m |
+| ARG_CRO_221101 | 23,327 | 1.10m | 0.88m | 1.92m |
+| ARG_CRO_222547 | 16,392 | 1.33m | 1.06m | 2.40m |
 
 ---
 
 ## Remaining Gaps
 
-### G1: Absolute-scale 3D Body Model (SAM-3D-body)
-**Status**: Not installed — requires CUDA + detectron2 (SageMaker GPU)
-- VideoPose3D gives root-relative 3D with undersized scale → cannot use PnP directly
-- SAM-3D-body gives absolute camera-relative 3D → enables direct PnP world lifting
-- Would run as part of full VISIO pipeline Docker on SageMaker
+### G1: Submission Packaging
+- Wire up pipeline JSON output → 15-joint submission NPZ format
+- Map H36M-17 joints to FIFA 15-joint format
+- Handle person slot assignment (track_id → fixed slot)
 
-### G2: Person Track-to-Slot Mapping
-**Status**: Not addressed
-- Submission: `(N_persons, N_frames, 15, 3)` with fixed person slots
-- ByteTrack track_ids need mapping to stable slots
-- Challenge eval uses per-frame Hungarian matching → identity consistency not scored
+### G2: 3D Skeleton Accuracy
+- Current 2D→3D lifting produces root-relative shapes with approximate scale
+- Absolute-scale body model (SAM-3D-body) would enable direct PnP world lifting
+- Would improve 3D joint accuracy beyond the current ray-cast + shape approach
 
-### G3: Submission Packaging
-**Status**: Not done
-- Wire up full pipeline output → 15-joint submission format
-- Run on val + test splits
-- Submit to Codabench
-
----
-
-## visio-tracking Pipeline Stages
-
-```
-visio-tracking/                              Status
-├── src/pipeline/stages/
-│   ├── detection_stage.py          ✓ RT-DETR v2 (r18vd)
-│   ├── tracking_stage.py           ✓ ByteTrack
-│   ├── calibration_stage.py        ✓ NBJW + KLT optical flow
-│   ├── camera_pose_stage.py        ✓ PnP from pitch keypoints + SLERP interp
-│   ├── pose_estimation_stage.py    ✓ ViTPose (BBoxMaskPose)
-│   ├── reid_stage.py               ✓ PRTReID
-│   ├── jersey_stage.py             ✓ MMOCR (DBNet + SAR)
-│   ├── team_clustering_stage.py    ✓ K-means on embeddings
-│   ├── team_side_stage.py          ✓ Pitch position labeling
-│   └── identity_resolution_stage.py ✓ Jersey + team fusion
-├── src/models/
-│   ├── calibration/nbjw_calibrator.py       ✓ HRNet keypoint + line detection
-│   ├── camera_pose/homography_decomposer.py ✓ H→R,t (fallback)
-│   ├── camera_pose/pnp_lifter.py            ✓ PnP 3D skeleton lifting
-│   ├── pose/bmp_pose_estimator.py           ✓ ViTPose inference
-│   └── pose/videopose3d_lifter.py           ✓ 2D→3D temporal lifting
-├── external_repos/
-│   ├── RT-DETR/          ✓ Detection backbone
-│   ├── BBoxMaskPose/     ✓ Pose estimation
-│   ├── ByteTrack/        ✓ Multi-object tracking
-│   ├── VideoPose3D/      ✓ 2D-to-3D lifting
-│   ├── sn-gamestate/     ✓ NBJW calibration
-│   └── PnLCalib/         ✓ Alternative calibration
-├── pretrained_models/
-│   ├── calibration/      ✓ NBJW HRNet weights
-│   └── videopose3d/      ✓ pretrained_h36m_detectron_coco.bin
-├── Dockerfile            ✓ Updated with VideoPose3D + camera_pose
-└── configs/pipeline.yaml
-```
+### G3: Codabench Submission
+- Submit to val leaderboard for official MPJPE score
+- Iterate on weakest components based on results
